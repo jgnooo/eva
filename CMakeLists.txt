@@ -21,6 +21,11 @@ option(EVA_BUILD_SAMPLES "Build EVA sample projects" OFF)
 option(EVA_ENABLE_WINDOW "Enable window support" OFF)
 option(EVA_ENABLE_RAYTRACING "Enable raytracing support" OFF)
 option(EVA_ENABLE_PERFORMANCE_QUERY "Enable performance query support" OFF)
+option(EVA_ENABLE_IMGUI "Enable Dear ImGui on windows (requires EVA_ENABLE_WINDOW)" OFF)
+
+if(EVA_ENABLE_IMGUI AND NOT EVA_ENABLE_WINDOW)
+    message(FATAL_ERROR "[EVA] EVA_ENABLE_IMGUI requires EVA_ENABLE_WINDOW=ON")
+endif()
 
 # Find Vulkan
 find_package(Vulkan REQUIRED)
@@ -71,6 +76,34 @@ endif()
 
 
 ################################################################################
+# Dear ImGui (GLFW + Vulkan backends; check if already configured by parent)
+################################################################################
+if(EVA_ENABLE_IMGUI)
+    if(NOT TARGET imgui)
+        message(STATUS "[EVA] Configuring Dear ImGui...")
+        set(EVA_IMGUI_DIR ${EVA_EXTERNAL_DIR}/imgui)
+        add_library(imgui STATIC
+            ${EVA_IMGUI_DIR}/imgui.cpp
+            ${EVA_IMGUI_DIR}/imgui_demo.cpp
+            ${EVA_IMGUI_DIR}/imgui_draw.cpp
+            ${EVA_IMGUI_DIR}/imgui_tables.cpp
+            ${EVA_IMGUI_DIR}/imgui_widgets.cpp
+            ${EVA_IMGUI_DIR}/backends/imgui_impl_glfw.cpp
+            ${EVA_IMGUI_DIR}/backends/imgui_impl_vulkan.cpp
+        )
+        target_include_directories(imgui PUBLIC
+            ${EVA_IMGUI_DIR}
+            ${EVA_IMGUI_DIR}/backends
+        )
+        target_link_libraries(imgui PUBLIC glfw Vulkan::Vulkan)
+        message(STATUS "[EVA] Dear ImGui configuration completed.")
+    else()
+        message(STATUS "[EVA] Using existing imgui target")
+    endif()
+endif()
+
+
+################################################################################
 # EVA Library
 ################################################################################
 # Create static library
@@ -103,6 +136,12 @@ PRIVATE
 if(EVA_ENABLE_WINDOW)
     target_compile_definitions(eva PUBLIC EVA_ENABLE_WINDOW)
     target_link_libraries(eva PRIVATE glfw)
+endif()
+
+# Dear ImGui (PUBLIC: apps build their UI with the ImGui API)
+if(EVA_ENABLE_IMGUI)
+    target_compile_definitions(eva PUBLIC EVA_ENABLE_IMGUI)
+    target_link_libraries(eva PUBLIC imgui)
 endif()
 
 # Android
@@ -270,6 +309,9 @@ if(EVA_BUILD_SAMPLES)
     endif()
     if(EVA_ENABLE_RAYTRACING AND EVA_ENABLE_WINDOW)
         add_subdirectory(samples/raytracing)
+    endif()
+    if(EVA_ENABLE_IMGUI)
+        add_subdirectory(samples/imgui)
     endif()
     message(STATUS "[EVA] Sample projects build configuration completed.")
 endif()

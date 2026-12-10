@@ -3,6 +3,11 @@
     #define GLFW_INCLUDE_VULKAN
     #include <GLFW/glfw3.h>
 #endif
+#ifdef EVA_ENABLE_IMGUI
+    #include "imgui.h"
+    #include "imgui_impl_glfw.h"
+    #include "imgui_impl_vulkan.h"
+#endif
 #include <array>
 #include <deque>
 #include <map>
@@ -273,6 +278,7 @@ struct Device::Impl {
 
     struct Features {
         bool synchronization2 = false;
+        bool dynamicRendering = false;
         bool nullDescriptor = false;
         bool pipelineRobustness = false;
         bool graphicsPipelineLibrary = false;
@@ -1124,7 +1130,12 @@ Device Runtime::createDevice(const DeviceSettings& settings)
     auto& qSync2 = queryChain.add(VkPhysicalDeviceSynchronization2Features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
     });
-    
+
+    // Provided by VK_VERSION_1_3
+    auto& qDynamicRendering = queryChain.add(VkPhysicalDeviceDynamicRenderingFeatures{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+    });
+
     // Provided by VK_VERSION_1_2
     auto& qFloat16Int8 = queryChain.add(VkPhysicalDeviceShaderFloat16Int8Features{
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES,
@@ -1274,6 +1285,16 @@ Device Runtime::createDevice(const DeviceSettings& settings)
             .synchronization2 = VK_TRUE,
         });
         enabledFeatures.synchronization2 = true;
+    }
+
+    // Provided by VK_VERSION_1_3 (render passes without VkRenderPass, e.g. Dear ImGui)
+    if (qDynamicRendering.dynamicRendering)
+    {
+        chain.add(VkPhysicalDeviceDynamicRenderingFeatures{
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES,
+            .dynamicRendering = VK_TRUE,
+        });
+        enabledFeatures.dynamicRendering = true;
     }
 
     // Provided by VK_EXT_shader_atomic_float
@@ -2708,6 +2729,8 @@ CommandBuffer CommandBuffer::barrier(
                     {SYNC_SCOPE::COMPUTE_WRITE, IMAGE_LAYOUT::GENERAL},
                     {SYNC_SCOPE::RAYTRACING_READ, IMAGE_LAYOUT::SHADER_READ_ONLY},
                     {SYNC_SCOPE::RAYTRACING_WRITE, IMAGE_LAYOUT::GENERAL},
+                    {SYNC_SCOPE::COLOR_ATTACHMENT_READ, IMAGE_LAYOUT::COLOR_ATTACHMENT},
+                    {SYNC_SCOPE::COLOR_ATTACHMENT_WRITE, IMAGE_LAYOUT::COLOR_ATTACHMENT},
                     {SYNC_SCOPE::PRESENT_SRC, IMAGE_LAYOUT::PRESENT_SRC},
                 };
 
@@ -4763,6 +4786,53 @@ struct Window::Impl {
     std::vector<CommandBuffer> prePresentCommandBuffers;
     std::vector<Semaphore> presentableSemaphores;
 
+    Device device;  // the device that owns the swapchain
+
+#ifdef EVA_ENABLE_IMGUI
+    bool imguiActive = false;
+    void shutdownImGui();
+#endif
+
+    // Sets one GLFW input callback. ImGui chains to the callbacks installed before its own,
+    // so while it is active its callbacks come off and go back on around the change.
+    template <typename SetCallback>
+    void setGlfwCallback(SetCallback set)
+    {
+        GLFWwindow* window = (GLFWwindow*)pWindow;
+#ifdef EVA_ENABLE_IMGUI
+        if (imguiActive)
+            ImGui_ImplGlfw_RestoreCallbacks(window);
+#endif
+        glfwSetWindowUserPointer(window, this);
+        set(window);
+#ifdef EVA_ENABLE_IMGUI
+        if (imguiActive)
+            ImGui_ImplGlfw_InstallCallbacks(window);
+#endif
+    }
+
+    // Input that ImGui takes is kept from the app callbacks. Releases always go through,
+    // so a key or button pressed outside the UI is never left held down.
+    bool imguiTakesMouse(int action) const
+    {
+#ifdef EVA_ENABLE_IMGUI
+        return imguiActive && action != GLFW_RELEASE && ImGui::GetIO().WantCaptureMouse;
+#else
+        (void)action;
+        return false;
+#endif
+    }
+
+    bool imguiTakesKeyboard(int action) const
+    {
+#ifdef EVA_ENABLE_IMGUI
+        return imguiActive && action != GLFW_RELEASE && ImGui::GetIO().WantCaptureKeyboard;
+#else
+        (void)action;
+        return false;
+#endif
+    }
+
     Impl(
         const GLFWwindow* pWindow,
         const VkSurfaceKHR vkSurface,
@@ -4785,6 +4855,10 @@ struct Window::Impl {
     {
     }
     ~Impl() {
+#ifdef EVA_ENABLE_IMGUI
+        if (imguiActive)
+            shutdownImGui();
+#endif
         for (auto image : swapchainImages)
         {
             image.destroy();
@@ -4815,8 +4889,22 @@ Window Runtime::createWindow(WindowCreateInfo info)
     
     VkSurfaceCapabilitiesKHR capabilities;
     ASSERT_SUCCESS(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pd, vkSurface, &capabilities));
-    EVA_ASSERT(capabilities.currentExtent.width == info.width      // in almost platforms
-        || capabilities.currentExtent.width == UINT32_MAX);     // in Wayland, etc.
+
+    /*
+    * The swapchain images take the surface's size in pixels. On hi-DPI displays (e.g. Retina)
+    * that is larger than info.width/height, which GLFW reads as screen coordinates.
+    * UINT32_MAX means the surface takes the swapchain's size (Wayland, etc.): use the framebuffer.
+    */
+    VkExtent2D extent = capabilities.currentExtent;
+    if (extent.width == UINT32_MAX)
+    {
+        int fbWidth = 0, fbHeight = 0;
+        glfwGetFramebufferSize(pWindow, &fbWidth, &fbHeight);
+        extent = {
+            std::clamp((uint32_t)fbWidth, capabilities.minImageExtent.width, capabilities.maxImageExtent.width),
+            std::clamp((uint32_t)fbHeight, capabilities.minImageExtent.height, capabilities.maxImageExtent.height),
+        };
+    }
 
     EVA_ASSERT( 
         ([&]() { 
@@ -4871,7 +4959,7 @@ Window Runtime::createWindow(WindowCreateInfo info)
         .minImageCount = minSwapChainImages,
         .imageFormat = (VkFormat)(uint32_t)info.swapChainImageFormat,
         .imageColorSpace = (VkColorSpaceKHR)(uint32_t)info.swapChainImageColorSpace,
-        .imageExtent = { info.width, info.height }, 
+        .imageExtent = extent,
         .imageArrayLayers = 1,
         .imageUsage = (VkImageUsageFlags)(uint32_t)info.swapChainImageUsage,
         .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,          // TODO: support VK_SHARING_MODE_CONCURRENT
@@ -4892,8 +4980,8 @@ Window Runtime::createWindow(WindowCreateInfo info)
                 vkImage,
                 VK_NULL_HANDLE,    // memory is owned by the swapchain
                 info.swapChainImageFormat,
-                info.width,
-                info.height,
+                extent.width,
+                extent.height,
                 1,                  // depth
                 1,                  // arrayLayers
                 info.swapChainImageUsage,
@@ -4907,14 +4995,16 @@ Window Runtime::createWindow(WindowCreateInfo info)
     auto pImpl = new Window::Impl(
         pWindow,
         vkSurface,
-        info.width,
-        info.height,
+        extent.width,
+        extent.height,
         impl().instance,
         info.device.impl().vkDevice,
         vkSwapchain,
         std::move(swapchainImages),
         info.swapChainImageFormat
     );
+
+    pImpl->device = info.device;
 
     auto numImages = pImpl->swapchainImages.size();
 
@@ -4956,13 +5046,17 @@ vkAcquireNextImageKHR must return in finite time with an allowed VkResult code.
 uint32_t Window::acquireNextImageIndex(Semaphore onNextScImageWritable) const
 {
     uint32_t imageIndex = 0;
-    ASSERT_SUCCESS(vkAcquireNextImageKHR(
+    VkResult result = vkAcquireNextImageKHR(
         impl().vkDevice,
         impl().vkSwapchain,
         UINT64_MAX,         // no timeout for simplicity
         onNextScImageWritable.impl().vkSemaphore,
         VK_NULL_HANDLE,     // no fence for simplicity
-        &imageIndex));
+        &imageIndex);
+
+    // Suboptimal still acquires an image (e.g. the window moved to a display of another scale).
+    if (result != VK_SUBOPTIMAL_KHR)
+        ASSERT_SUCCESS(result);
 
     return imageIndex;
 }
@@ -4981,7 +5075,11 @@ void Window::present(Queue queue, std::vector<Semaphore> waitSemaphores, uint32_
         .pSwapchains = &impl().vkSwapchain,
         .pImageIndices = &imageIndex
     };
-    ASSERT_SUCCESS(vkQueuePresentKHR(queue.impl().vkQueue, &presentInfo));
+    VkResult result = vkQueuePresentKHR(queue.impl().vkQueue, &presentInfo);
+
+    // Suboptimal still presents the image.
+    if (result != VK_SUBOPTIMAL_KHR)
+        ASSERT_SUCCESS(result);
 }
 
 std::pair<CommandBuffer, Semaphore> Window::getNextPresentingContext(Semaphore onNextScImageWritable) const
@@ -5003,6 +5101,21 @@ void Window::present(Queue queue) const
     impl().presentingImgIdx = uint32_t(-1);
 
     present(queue, {impl().presentableSemaphores[imageIndex]}, imageIndex);
+}
+
+uint32_t Window::presentingImageIndex() const
+{
+    return impl().presentingImgIdx;
+}
+
+uint32_t Window::width() const
+{
+    return impl().width;
+}
+
+uint32_t Window::height() const
+{
+    return impl().height;
 }
 
 bool Window::shouldClose() const
@@ -5033,71 +5146,176 @@ void Window::setMouseButtonCallback(void (*callback)(int button, int action, dou
 {
     impl().mouseButtonCallback = callback;
 
-    auto glfwCallback = [](GLFWwindow* window, int button, int action, int mods) {
-        // Get Window::Impl from user pointer
-        Window::Impl* pImpl = (Window::Impl*)glfwGetWindowUserPointer(window);
-        if (pImpl && pImpl->mouseButtonCallback) {
-            double xpos, ypos;
-            glfwGetCursorPos(window, &xpos, &ypos);
-            pImpl->mouseButtonCallback(button, action, xpos, ypos);
-        }
-    };
-
-    // Set user pointer to Window::Impl
-    glfwSetWindowUserPointer((GLFWwindow*)impl().pWindow, const_cast<Window::Impl*>(&impl()));
-    glfwSetMouseButtonCallback((GLFWwindow*)impl().pWindow, glfwCallback);
+    impl().setGlfwCallback([](GLFWwindow* window) {
+        glfwSetMouseButtonCallback(window, [](GLFWwindow* window, int button, int action, int mods) {
+            Window::Impl* pImpl = (Window::Impl*)glfwGetWindowUserPointer(window);
+            if (pImpl && pImpl->mouseButtonCallback && !pImpl->imguiTakesMouse(action)) {
+                double xpos, ypos;
+                glfwGetCursorPos(window, &xpos, &ypos);
+                pImpl->mouseButtonCallback(button, action, xpos, ypos);
+            }
+        });
+    });
 }
 
 void Window::setKeyCallback(void (*callback)(int key, int action, int mods))
 {
     impl().keyCallback = callback;
 
-    auto glfwCallback = [](GLFWwindow* window, int key, int scancode, int action, int mods) {
-        // Get Window::Impl from user pointer
-        Window::Impl* pImpl = (Window::Impl*)glfwGetWindowUserPointer(window);
-        if (pImpl && pImpl->keyCallback) {
-            pImpl->keyCallback(key, action, mods);
-        }
-    };
-
-    // Set user pointer to Window::Impl
-    glfwSetWindowUserPointer((GLFWwindow*)impl().pWindow, const_cast<Window::Impl*>(&impl()));
-    glfwSetKeyCallback((GLFWwindow*)impl().pWindow, glfwCallback);
+    impl().setGlfwCallback([](GLFWwindow* window) {
+        glfwSetKeyCallback(window, [](GLFWwindow* window, int key, int scancode, int action, int mods) {
+            Window::Impl* pImpl = (Window::Impl*)glfwGetWindowUserPointer(window);
+            if (pImpl && pImpl->keyCallback && !pImpl->imguiTakesKeyboard(action)) {
+                pImpl->keyCallback(key, action, mods);
+            }
+        });
+    });
 }
 
 void Window::setCursorPosCallback(void (*callback)(double xpos, double ypos))
 {
     impl().cursorPosCallback = callback;
 
-    auto glfwCallback = [](GLFWwindow* window, double xpos, double ypos) {
-        // Get Window::Impl from user pointer
-        Window::Impl* pImpl = (Window::Impl*)glfwGetWindowUserPointer(window);
-        if (pImpl && pImpl->cursorPosCallback) {
-            pImpl->cursorPosCallback(xpos, ypos);
-        }
-    };
-
-    // Set user pointer to Window::Impl
-    glfwSetWindowUserPointer((GLFWwindow*)impl().pWindow, const_cast<Window::Impl*>(&impl()));
-    glfwSetCursorPosCallback((GLFWwindow*)impl().pWindow, glfwCallback);
+    // Cursor motion always reaches the app: a drag that began outside the UI keeps its positions.
+    impl().setGlfwCallback([](GLFWwindow* window) {
+        glfwSetCursorPosCallback(window, [](GLFWwindow* window, double xpos, double ypos) {
+            Window::Impl* pImpl = (Window::Impl*)glfwGetWindowUserPointer(window);
+            if (pImpl && pImpl->cursorPosCallback) {
+                pImpl->cursorPosCallback(xpos, ypos);
+            }
+        });
+    });
 }
 
 void Window::setScrollCallback(void (*callback)(double xoffset, double yoffset))
 {
     impl().scrollCallback = callback;
 
-    auto glfwCallback = [](GLFWwindow* window, double xoffset, double yoffset) {
-        // Get Window::Impl from user pointer
-        Window::Impl* pImpl = (Window::Impl*)glfwGetWindowUserPointer(window);
-        if (pImpl && pImpl->scrollCallback) {
-            pImpl->scrollCallback(xoffset, yoffset);
-        }
+    impl().setGlfwCallback([](GLFWwindow* window) {
+        glfwSetScrollCallback(window, [](GLFWwindow* window, double xoffset, double yoffset) {
+            Window::Impl* pImpl = (Window::Impl*)glfwGetWindowUserPointer(window);
+            if (pImpl && pImpl->scrollCallback && !pImpl->imguiTakesMouse(GLFW_PRESS)) {
+                pImpl->scrollCallback(xoffset, yoffset);
+            }
+        });
+    });
+}
+
+
+#ifdef EVA_ENABLE_IMGUI
+static void checkImGuiVkResult(VkResult result)
+{
+    if (result < 0)    // ImGui also reports positive (non-error) results
+        ASSERT_SUCCESS(result);
+}
+
+void Window::initImGui()
+{
+    EVA_ASSERT(!impl().imguiActive);
+    // ImGui draws through dynamic rendering into the swapchain images
+    EVA_ASSERT(impl().device.impl().features.dynamicRendering);
+    EVA_ASSERT((uint32_t)impl().swapchainImages.front().impl().usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    EVA_ASSERT(impl().device.impl().qfIndex[queue_graphics] != uint32_t(-1));
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::StyleColorsDark();
+
+    GLFWwindow* window = (GLFWwindow*)impl().pWindow;
+    glfwSetWindowUserPointer(window, &impl());
+    // ImGui's callbacks go on top of the ones set with set*Callback() and chain to them
+    ImGui_ImplGlfw_InitForVulkan(window, true);
+
+    const Device& device = impl().device;
+    const uint32_t imageCount = (uint32_t)impl().swapchainImages.size();
+    // Read by ImGui_ImplVulkan_Init only, which creates the pipeline for this format
+    VkFormat colorFormat = (VkFormat)(uint32_t)impl().swapchainImageFormat;
+
+    ImGui_ImplVulkan_InitInfo initInfo{};
+    initInfo.ApiVersion         = VK_API_VERSION_1_3;
+    initInfo.Instance           = impl().vkInstance;
+    initInfo.PhysicalDevice     = device.impl().vkPhysicalDevice;
+    initInfo.Device             = device.impl().vkDevice;
+    // Font and texture uploads are submitted to this queue
+    initInfo.QueueFamily        = device.impl().qfIndex[queue_graphics];
+    initInfo.Queue              = device.queue(queue_graphics).impl().vkQueue;
+    // ImGui creates and owns its descriptor pool
+    initInfo.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_SAMPLED_IMAGE_POOL_SIZE;
+    initInfo.MinImageCount      = std::max(imageCount, 2u);
+    initInfo.ImageCount         = std::max(imageCount, 2u);
+    initInfo.UseDynamicRendering = true;
+    initInfo.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    initInfo.PipelineInfoMain.PipelineRenderingCreateInfo = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = 1,
+        .pColorAttachmentFormats = &colorFormat,
+    };
+    initInfo.CheckVkResultFn = checkImGuiVkResult;
+
+    ImGui_ImplVulkan_Init(&initInfo);
+    impl().imguiActive = true;
+}
+
+void Window::newImGuiFrame() const
+{
+    EVA_ASSERT(impl().imguiActive);
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplGlfw_NewFrame();
+    ImGui::NewFrame();
+}
+
+void Window::renderImGui(
+    CommandBuffer cmd,
+    Image target,
+    std::optional<std::array<float, 4>> clearColor) const
+{
+    EVA_ASSERT(impl().imguiActive);
+    // The pipeline was created for the swapchain format
+    EVA_ASSERT(target.impl().format == impl().swapchainImageFormat);
+    EVA_ASSERT((uint32_t)target.impl().usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+
+    ImGui::Render();
+
+    VkRenderingAttachmentInfo colorAttachment{
+        .sType       = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView   = target.view().impl().vkImageView,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        .loadOp      = clearColor ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD,
+        .storeOp     = VK_ATTACHMENT_STORE_OP_STORE,
+    };
+    if (clearColor)
+        std::copy(clearColor->begin(), clearColor->end(), colorAttachment.clearValue.color.float32);
+
+    VkRenderingInfo renderingInfo{
+        .sType                = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea           = { { 0, 0 }, { target.impl().width, target.impl().height } },
+        .layerCount           = 1,
+        .colorAttachmentCount = 1,
+        .pColorAttachments    = &colorAttachment,
     };
 
-    // Set user pointer to Window::Impl
-    glfwSetWindowUserPointer((GLFWwindow*)impl().pWindow, const_cast<Window::Impl*>(&impl()));
-    glfwSetScrollCallback((GLFWwindow*)impl().pWindow, glfwCallback);
+    VkCommandBuffer vkCmd = cmd.impl().vkCmdBuffer;
+    vkCmdBeginRendering(vkCmd, &renderingInfo);
+    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), vkCmd);
+    vkCmdEndRendering(vkCmd);
 }
+
+void Window::shutdownImGui()
+{
+    EVA_ASSERT(impl().imguiActive);
+    impl().shutdownImGui();
+}
+
+void Window::Impl::shutdownImGui()
+{
+    // ImGui's pipeline, buffers and textures may still be in use by submitted frames
+    ASSERT_SUCCESS(vkDeviceWaitIdle(vkDevice));
+    ImGui_ImplVulkan_Shutdown();
+    ImGui_ImplGlfw_Shutdown();     // puts back the callbacks it chained to
+    ImGui::DestroyContext();
+    imguiActive = false;
+}
+#endif // EVA_ENABLE_IMGUI
 #endif // EVA_ENABLE_WINDOW
 
 

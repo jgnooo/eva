@@ -1501,6 +1501,8 @@ struct SYNC_SCOPE {
     inline static T ASBUILD_READ_AS     = {PIPELINE_STAGE::ACCELERATION_STRUCTURE_BUILD, ACCESS::ACCELERATION_STRUCTURE_READ};
     inline static T ASBUILD_WRITE_AS    = {PIPELINE_STAGE::ACCELERATION_STRUCTURE_BUILD, ACCESS::ACCELERATION_STRUCTURE_WRITE};
     inline static T ASBUILD_READ_WRITE_AS  = {PIPELINE_STAGE::ACCELERATION_STRUCTURE_BUILD, ACCESS::ACCELERATION_STRUCTURE_READ | ACCESS::ACCELERATION_STRUCTURE_WRITE};
+    inline static T COLOR_ATTACHMENT_READ  = {PIPELINE_STAGE::COLOR_ATTACHMENT_OUTPUT, ACCESS::COLOR_ATTACHMENT_READ};
+    inline static T COLOR_ATTACHMENT_WRITE = {PIPELINE_STAGE::COLOR_ATTACHMENT_OUTPUT, ACCESS::COLOR_ATTACHMENT_WRITE};
     inline static T PRESENT_SRC         = {(PIPELINE_STAGE)(uint64_t)-1, (ACCESS)(uint64_t)-1};
 };
 
@@ -1865,6 +1867,15 @@ public:
     std::pair<CommandBuffer, Semaphore> getNextPresentingContext(Semaphore onNextScImageWritable) const;
     void present(Queue queue) const;
 
+    // Index of the swapchain image acquired by the last getNextPresentingContext(),
+    // valid until present(). uint32_t(-1) when no image is in flight.
+    uint32_t presentingImageIndex() const;
+
+    // Size of the swapchain images in pixels. On hi-DPI displays (e.g. Retina) this is
+    // larger than WindowCreateInfo::width/height, which are in screen coordinates.
+    uint32_t width() const;
+    uint32_t height() const;
+
     bool shouldClose() const;
     void pollEvents() const;
 
@@ -1878,6 +1889,31 @@ public:
     void setKeyCallback(void (*callback)(int key, int action, int mods));
     void setCursorPosCallback(void (*callback)(double xpos, double ypos));
     void setScrollCallback(void (*callback)(double xoffset, double yoffset));
+
+#ifdef EVA_ENABLE_IMGUI
+    /*
+    * Dear ImGui on this window (GLFW + Vulkan backends, dynamic rendering).
+    * - initImGui() creates the ImGui context and needs a swapchain with COLOR_ATTACHMENT usage.
+    *   Style it and add fonts through ImGui::GetStyle() / ImGui::GetIO() afterwards.
+    * - While ImGui is active, presses and scrolls it captures (io.WantCaptureMouse /
+    *   WantCaptureKeyboard) do not reach the callbacks given to set*Callback().
+    *   Releases and cursor motion always do.
+    * - The window shuts ImGui down when it is destroyed, if shutdownImGui() was not called.
+    */
+    void initImGui();
+    void newImGuiFrame() const;
+
+    // Ends the ImGui frame and records its draw commands into cmd, rendering into target:
+    // a COLOR_ATTACHMENT image in this window's swapchain format (typically
+    // swapChainImages()[presentingImageIndex()]), already in COLOR_ATTACHMENT layout.
+    // With clearColor, target is cleared first; without it, the UI is drawn over its contents.
+    void renderImGui(
+        CommandBuffer cmd,
+        Image target,
+        std::optional<std::array<float, 4>> clearColor = std::nullopt) const;
+
+    void shutdownImGui();
+#endif // EVA_ENABLE_IMGUI
 };
 #endif // EVA_ENABLE_WINDOW
 
